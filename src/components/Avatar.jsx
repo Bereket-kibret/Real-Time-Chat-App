@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 
 const GRADIENTS = [
   'from-[#3E2723] to-[#5D4037] text-[#C8E6C9]',
@@ -21,6 +21,10 @@ function getInitials(name = '?') {
 
 export default function Avatar({ user, size = 'md', showOnline = false, isOnline = false }) {
   const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [user?.photoURL]);
 
   const sizeMap = {
     sm: 'w-8 h-8 text-xs',

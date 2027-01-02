@@ -50,7 +50,7 @@ export default function LoginPage() {
 
         {!isFirebaseConfigured && (
           <div className="mb-5 rounded-xl bg-[#DCFCE7] border border-[#81C784] px-3.5 py-2.5 text-xs text-black">
-            Running in <span className="font-semibold">Local WebSocket Mode</span> (Firebase env not set). Register two accounts in separate tabs to test live chat!
+            Firebase is not configured. Check your <span className="font-semibold">.env</span> file and start the Firebase emulators.
           </div>
         )}
 

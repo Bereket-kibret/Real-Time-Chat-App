@@ -1,0 +1,405 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model (PulseChat)
+    // ===============================================================
+    //
+    // Collection: users/{uid}
+    // Document ID: Firebase Auth UID ({uid})
+    // Fields:
+    //   - uid: string (required, immutable, 1..128 chars, must equal {uid})
+    //   - email: string (required, immutable, valid email, 3..254 chars)
+    //   - displayName: string (required, 1..100 chars)
+    //   - photoURL: string (required, 0..2048 chars, empty string or http(s) URL)
+    //   - bio: string (required, 0..500 chars, empty string allowed)
+    //   - createdAt: int (required, immutable, epoch ms: 1..9999999999999)
+    //   - lastSeen: int (required, epoch ms: 1..9999999999999)
+    // Access:
+    //   - read (get, list): any authenticated user (required for chat user
+    //     directory sidebar). NOTE: Contains `email` PII; see production
+    //     hardening note below before broad deployment.
+    //   - create/update: owner only ({uid} == request.auth.uid)
+    //   - delete: denied
+    //
+    // Collection: conversations/{conversationId}
+    // Document ID: sorted participant UIDs joined by '_' ([uid1, uid2].sort().join('_'))
+    // Fields:
+    //   - id: string (required, immutable, must equal {conversationId})
+    //   - participants: list<string> (required, immutable, exactly 2 unique UIDs,
+    //       lexicographically sorted: participants[0] < participants[1],
+    //       each 1..128 chars, must equal id when joined with '_',
+    //       must contain request.auth.uid)
+    //   - lastMessage: string (required, 0..4000 chars)
+    //   - lastMessageId: string (optional, 0..128 chars)
+    //   - lastMessageSenderId: string (optional, 0..128 chars; must equal
+    //       request.auth.uid on create or when modified on update)
+    //   - lastMessageDeleted: bool (optional)
+    //   - updatedAt: int (required, epoch ms: 1..9999999999999)
+    // Access:
+    //   - read (get, list): participants only (queries must filter with
+    //       where('participants', 'array-contains', request.auth.uid))
+    //   - create: authenticated participant creating a canonical sorted pair
+    //   - update: existing participant only; id & participants immutable
+    //   - delete: denied
+    //
+    // Subcollection: conversations/{conversationId}/messages/{messageId}
+    // Document ID: message ID ({messageId}, e.g., UUID, 1..128 chars)
+    // Fields:
+    //   - id: string (required, immutable, 1..128 chars, must equal {messageId})
+    //   - conversationId: string (required, immutable, 3..257 chars,
+    //       must equal {conversationId})
+    //   - senderId: string (required, immutable, 1..128 chars,
+    //       must equal request.auth.uid on create)
+    //   - receiverId: string (required, immutable, 1..128 chars,
+    //       must be in conversation participants and != senderId)
+    //   - text: string (required, 1..4000 chars; 'This message was deleted'
+    //       when soft-deleted)
+    //   - timestamp: int (required, immutable, epoch ms: 1..9999999999999)
+    //   - status: string (required; create: 'sent' | 'delivered';
+    //       update transitions by receiver only:
+    //       'sent' -> 'delivered' | 'read', 'delivered' -> 'read')
+    //   - edited: bool (required; false on create; true on edit;
+    //       unchanged or false on soft-delete)
+    //   - deleted: bool (required; false on create; true on soft-delete)
+    //   - editedAt: int (optional; forbidden on create; required on edit,
+    //       epoch ms: 1..9999999999999)
+    // Access:
+    //   - read (get, list): participants of existing parent conversation
+    //   - create: sender who is a participant of post-write parent conversation
+    //       (uses existsAfter/getAfter to support atomic first-message writeBatch)
+    //   - update: participants only, strictly split into:
+    //       1. Sender edit (non-deleted message only)
+    //       2. Sender soft-delete (false -> true only)
+    //       3. Receiver forward-only status update
+    //   - delete: denied (app uses soft delete)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    function isValidUid(val) {
+      return val is string && val.size() >= 1 && val.size() <= 128;
+    }
+
+    // Matches JS Date.now() integer epoch milliseconds (bounded to prevent
+    // negative values, zero, floats, or extreme 64-bit overflows).
+    // Hardening note: prefer Firestore serverTimestamp() (`timestamp` type)
+    // validated against request.time in production.
+    function isValidTimestampMs(val) {
+      return val is int && val > 0 && val <= 9999999999999;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function matchesAuthEmailIfPresent(email) {
+      return !('email' in request.auth.token) ||
+             request.auth.token.email == null ||
+             email.lower() == request.auth.token.email.lower();
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isConversationParticipant(conversationId) {
+      let convPath = /databases/$(database)/documents/conversations/$(conversationId);
+      return exists(convPath) &&
+             get(convPath).data.participants is list &&
+             request.auth.uid in get(convPath).data.participants;
+    }
+
+    // Checks parent conversation membership AFTER the current write/batch
+    // completes so both first-message atomic writeBatches and subsequent
+    // standalone or batched messages evaluate properly.
+    function isValidMessageCreateParticipants(conversationId, senderId, receiverId) {
+      let convPath = /databases/$(database)/documents/conversations/$(conversationId);
+      return existsAfter(convPath) &&
+             getAfter(convPath).data.participants is list &&
+             senderId in getAfter(convPath).data.participants &&
+             receiverId in getAfter(convPath).data.participants;
+    }
+
+    // ===============================================================
+    // Domain Validators (called in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      let allowedKeys = [
+        'uid',
+        'email',
+        'displayName',
+        'photoURL',
+        'bio',
+        'createdAt',
+        'lastSeen'
+      ];
+      return hasRequiredFields(data, allowedKeys) &&
+             hasOnlyAllowedFields(data, allowedKeys) &&
+             isValidUid(data.uid) &&
+             data.uid == uid &&
+             isValidEmail(data.email) &&
+             data.displayName is string &&
+             data.displayName.size() >= 1 &&
+             data.displayName.size() <= 100 &&
+             data.photoURL is string &&
+             data.photoURL.size() <= 2048 &&
+             (data.photoURL == '' || isValidUrl(data.photoURL)) &&
+             data.bio is string &&
+             data.bio.size() <= 500 &&
+             isValidTimestampMs(data.createdAt) &&
+             isValidTimestampMs(data.lastSeen);
+    }
+
+    function isValidConversation(data, conversationId) {
+      let requiredKeys = ['id', 'participants', 'lastMessage', 'updatedAt'];
+      let allowedKeys = [
+        'id',
+        'participants',
+        'lastMessage',
+        'lastMessageId',
+        'lastMessageSenderId',
+        'lastMessageDeleted',
+        'updatedAt'
+      ];
+      return hasRequiredFields(data, requiredKeys) &&
+             hasOnlyAllowedFields(data, allowedKeys) &&
+             data.id is string &&
+             data.id == conversationId &&
+             data.participants is list &&
+             data.participants.size() == 2 &&
+             isValidUid(data.participants[0]) &&
+             isValidUid(data.participants[1]) &&
+             data.participants[0] < data.participants[1] &&
+             conversationId == data.participants[0] + '_' + data.participants[1] &&
+             data.lastMessage is string &&
+             data.lastMessage.size() <= 4000 &&
+             (!('lastMessageId' in data) ||
+               (data.lastMessageId is string && data.lastMessageId.size() <= 128)) &&
+             (!('lastMessageSenderId' in data) ||
+               (data.lastMessageSenderId is string && data.lastMessageSenderId.size() <= 128)) &&
+             (!('lastMessageDeleted' in data) ||
+               data.lastMessageDeleted is bool) &&
+             isValidTimestampMs(data.updatedAt);
+    }
+
+    function isValidMessageDoc(data, conversationId, messageId) {
+      let requiredKeys = [
+        'id',
+        'conversationId',
+        'senderId',
+        'receiverId',
+        'text',
+        'timestamp',
+        'status',
+        'edited',
+        'deleted'
+      ];
+      let allowedKeys = [
+        'id',
+        'conversationId',
+        'senderId',
+        'receiverId',
+        'text',
+        'timestamp',
+        'status',
+        'edited',
+        'deleted',
+        'editedAt'
+      ];
+      return hasRequiredFields(data, requiredKeys) &&
+             hasOnlyAllowedFields(data, allowedKeys) &&
+             isValidUid(data.id) &&
+             data.id == messageId &&
+             data.conversationId is string &&
+             data.conversationId == conversationId &&
+             data.conversationId.size() >= 3 &&
+             data.conversationId.size() <= 257 &&
+             isValidUid(data.senderId) &&
+             isValidUid(data.receiverId) &&
+             data.receiverId != data.senderId &&
+             data.text is string &&
+             data.text.size() >= 1 &&
+             data.text.size() <= 4000 &&
+             isValidTimestampMs(data.timestamp) &&
+             data.status in ['sent', 'delivered', 'read'] &&
+             data.edited is bool &&
+             data.deleted is bool &&
+             (!('editedAt' in data) || isValidTimestampMs(data.editedAt));
+    }
+
+    function isValidMessageCreate(data, conversationId, messageId) {
+      return isValidMessageDoc(data, conversationId, messageId) &&
+             !('editedAt' in data) &&
+             data.senderId == request.auth.uid &&
+             data.status in ['sent', 'delivered'] &&
+             data.edited == false &&
+             data.deleted == false;
+    }
+
+    function isValidMessageEdit() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      return request.auth.uid == resource.data.senderId &&
+             resource.data.deleted == false &&
+             request.resource.data.deleted == false &&
+             affected.hasOnly(['text', 'edited', 'editedAt']) &&
+             request.resource.data.edited == true &&
+             'editedAt' in request.resource.data &&
+             isValidTimestampMs(request.resource.data.editedAt);
+    }
+
+    function isValidMessageSoftDelete() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      return request.auth.uid == resource.data.senderId &&
+             resource.data.deleted == false &&
+             affected.hasOnly(['deleted', 'text', 'edited']) &&
+             request.resource.data.deleted == true &&
+             request.resource.data.text == 'This message was deleted' &&
+             (request.resource.data.edited == resource.data.edited ||
+              request.resource.data.edited == false);
+    }
+
+    function isValidMessageStatusUpdate() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let prevStatus = resource.data.status;
+      let nextStatus = request.resource.data.status;
+      return request.auth.uid == resource.data.receiverId &&
+             affected.hasOnly(['status']) &&
+             ((prevStatus == 'sent' && nextStatus in ['delivered', 'read']) ||
+              (prevStatus == 'delivered' && nextStatus == 'read'));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Users collection
+    // WARNING (PII trade-off): `read` is allowed for all authenticated users
+    // because the PulseChat sidebar lists and searches registered users
+    // including `email`. Before broad production rollout, split public
+    // directory fields into `users_public` and keep `email` in an owner-only
+    // `users_private` collection.
+    match /users/{uid} {
+      allow read: if isAuthenticated();
+
+      allow create: if isOwner(uid) &&
+                       uidUnchanged() &&
+                       isValidUser(request.resource.data, uid) &&
+                       matchesAuthEmailIfPresent(request.resource.data.email);
+
+      allow update: if isOwner(uid) &&
+                       uidNotModified() &&
+                       isValidUser(request.resource.data, uid) &&
+                       areImmutableFieldsUnchanged(['uid', 'email', 'createdAt']) &&
+                       request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['displayName', 'photoURL', 'bio', 'lastSeen']);
+
+      allow delete: if false;
+    }
+
+    // Conversations collection
+    match /conversations/{conversationId} {
+      allow read: if isAuthenticated() &&
+                     request.auth.uid in resource.data.participants;
+
+      allow create: if isAuthenticated() &&
+                       isValidConversation(request.resource.data, conversationId) &&
+                       request.auth.uid in request.resource.data.participants &&
+                       (!('lastMessageSenderId' in request.resource.data) ||
+                         request.resource.data.lastMessageSenderId == request.auth.uid);
+
+      allow update: if isAuthenticated() &&
+                       request.auth.uid in resource.data.participants &&
+                       isValidConversation(request.resource.data, conversationId) &&
+                       areImmutableFieldsUnchanged(['id', 'participants']) &&
+                       request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly([
+                           'lastMessage',
+                           'lastMessageId',
+                           'lastMessageSenderId',
+                           'lastMessageDeleted',
+                           'updatedAt'
+                         ]) &&
+                       (!('lastMessageSenderId' in request.resource.data) ||
+                         request.resource.data.lastMessageSenderId == resource.data.get('lastMessageSenderId', null) ||
+                         request.resource.data.lastMessageSenderId == request.auth.uid);
+
+      allow delete: if false;
+
+      // Messages subcollection
+      match /messages/{messageId} {
+        allow read: if isAuthenticated() &&
+                       isConversationParticipant(conversationId);
+
+        allow create: if isAuthenticated() &&
+                         isValidMessageCreate(request.resource.data, conversationId, messageId) &&
+                         isValidMessageCreateParticipants(
+                           conversationId,
+                           request.resource.data.senderId,
+                           request.resource.data.receiverId
+                         );
+
+        allow update: if isAuthenticated() &&
+                         isConversationParticipant(conversationId) &&
+                         isValidMessageDoc(request.resource.data, conversationId, messageId) &&
+                         areImmutableFieldsUnchanged([
+                           'id',
+                           'conversationId',
+                           'senderId',
+                           'receiverId',
+                           'timestamp'
+                         ]) &&
+                         (isValidMessageEdit() ||
+                          isValidMessageSoftDelete() ||
+                          isValidMessageStatusUpdate());
+
+        allow delete: if false;
+      }
+    }
+
+    // Default deny all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

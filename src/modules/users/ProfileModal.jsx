@@ -1,8 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X, Save, User, Image, FileText } from 'lucide-react';
 import Avatar from '../../components/Avatar';
 import { useAuth } from '../auth/AuthContext';
-import { useWebSocket } from '../status/WebSocketContext';
 
 const PRESET_AVATARS = [
   'https://api.dicebear.com/9.x/avataaars/svg?seed=Felix',
@@ -14,13 +13,22 @@ const PRESET_AVATARS = [
 
 export default function ProfileModal({ isOpen, onClose }) {
   const { user, updateProfile } = useAuth();
-  const { sendUserUpdatedWs } = useWebSocket();
 
   const [displayName, setDisplayName] = useState(user?.displayName || '');
   const [photoURL, setPhotoURL] = useState(user?.photoURL || '');
   const [bio, setBio] = useState(user?.bio || '');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+
+  // Sync form fields whenever modal opens or user data updates
+  useEffect(() => {
+    if (isOpen && user) {
+      setDisplayName(user.displayName || '');
+      setPhotoURL(user.photoURL || '');
+      setBio(user.bio || '');
+      setError('');
+    }
+  }, [isOpen, user]);
 
   if (!isOpen || !user) return null;
 
@@ -33,12 +41,11 @@ export default function ProfileModal({ isOpen, onClose }) {
     setSaving(true);
     setError('');
     try {
-      const updated = await updateProfile({
+      await updateProfile({
         displayName: displayName.trim(),
         photoURL: photoURL.trim(),
         bio: bio.trim(),
       });
-      if (updated) sendUserUpdatedWs(updated);
       onClose();
     } catch (err) {
       setError(err.message || 'Could not update profile.');

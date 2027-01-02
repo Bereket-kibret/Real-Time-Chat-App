@@ -1,15 +1,15 @@
-import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { LogOut, MessageSquare, Settings, Wifi, WifiOff } from 'lucide-react';
 import { useAuth } from '../auth/AuthContext';
 import { useWebSocket } from '../status/WebSocketContext';
 import {
   deleteMessage,
   editMessage,
-  fetchAllMessagesForUser,
-  fetchUsers,
   getConversationId,
+  markMessagesDelivered,
   markMessagesRead,
   saveMessage,
+  subscribeUserConversationsAndMessages,
   subscribeUsers,
 } from '../../services/chatService';
 import Avatar from '../../components/Avatar';
@@ -20,185 +20,160 @@ import { isFirebaseConfigured } from '../../firebase/config';
 
 export default function ChatLayout() {
   const { user, logout } = useAuth();
-  const {
-    connected,
-    onlineUserIds,
-    typingUsers,
-    subscribe,
-    sendMessageWs,
-    sendTypingWs,
-    sendReadReceiptWs,
-    sendEditWs,
-    sendDeleteWs,
-  } = useWebSocket();
+  const { connected, onlineUserIds, lastSeenByUser, typingUsers, sendTypingWs } =
+    useWebSocket();
 
   const [users, setUsers] = useState([]);
   const [selectedUserId, setSelectedUserId] = useState(null);
   const [messagesByConv, setMessagesByConv] = useState({});
+  const [pendingMsgsByConv, setPendingMsgsByConv] = useState({});
   const [profileOpen, setProfileOpen] = useState(false);
 
-  // Load users and subscribe to updates
+  // Track in-flight status transitions so snapshots never trigger duplicate writes
+  const pendingDeliveredRef = useRef(new Set());
+  const pendingReadRef = useRef(new Set());
+
+  // Live subscription to all registered users in Firestore
   useEffect(() => {
+    if (!user?.uid) {
+      setUsers([]);
+      return;
+    }
     const unsub = subscribeUsers((list) => {
       setUsers(list);
     });
     return () => unsub();
-  }, []);
-
-  // Load all existing chat history for the signed-in user
-  useEffect(() => {
-    if (!user?.uid) return;
-    fetchAllMessagesForUser(user.uid)
-      .then((allMsgs) => {
-        const grouped = {};
-        for (const m of allMsgs) {
-          if (!grouped[m.conversationId]) grouped[m.conversationId] = [];
-          grouped[m.conversationId].push(m);
-        }
-        for (const convId of Object.keys(grouped)) {
-          grouped[convId].sort((a, b) => a.timestamp - b.timestamp);
-        }
-        setMessagesByConv(grouped);
-      })
-      .catch(console.error);
   }, [user?.uid]);
 
-  // Subscribe to real-time WebSocket events
+  // Live subscription to conversations & messages in Firestore (no refresh needed)
   useEffect(() => {
-    const unsub = subscribe((event) => {
-      switch (event.type) {
-        case 'new_message': {
-          const msg = event.message;
-          setMessagesByConv((prev) => {
-            const list = prev[msg.conversationId] || [];
-            if (list.some((m) => m.id === msg.id)) return prev;
-            return {
-              ...prev,
-              [msg.conversationId]: [...list, msg],
-            };
-          });
+    if (!user?.uid) {
+      setMessagesByConv({});
+      setPendingMsgsByConv({});
+      pendingDeliveredRef.current.clear();
+      pendingReadRef.current.clear();
+      return;
+    }
 
-          // If this conversation is currently open and we are the receiver, mark as read immediately
-          if (
-            user?.uid &&
-            msg.receiverId === user.uid &&
-            selectedUserId === msg.senderId
-          ) {
-            markMessagesRead(msg.conversationId, [msg.id]).catch(console.error);
-            sendReadReceiptWs(msg.conversationId, msg.senderId, [msg.id]);
-            setMessagesByConv((prev) => ({
-              ...prev,
-              [msg.conversationId]: (prev[msg.conversationId] || []).map((m) =>
-                m.id === msg.id ? { ...m, status: 'read' } : m
-              ),
-            }));
+    const unsub = subscribeUserConversationsAndMessages(
+      user.uid,
+      (convId, msgs) => {
+        setMessagesByConv((prev) => ({
+          ...prev,
+          [convId]: msgs,
+        }));
+        const syncedIds = new Set(msgs.map((m) => m.id));
+        setPendingMsgsByConv((prev) => {
+          const pending = prev[convId];
+          if (!pending?.length) return prev;
+          const remaining = pending.filter((m) => !syncedIds.has(m.id));
+          if (remaining.length === pending.length) return prev;
+          if (remaining.length === 0) {
+            const next = { ...prev };
+            delete next[convId];
+            return next;
           }
-          break;
-        }
-
-        case 'message_status': {
-          const { conversationId, messageId, status } = event;
-          setMessagesByConv((prev) => ({
-            ...prev,
-            [conversationId]: (prev[conversationId] || []).map((m) =>
-              m.id === messageId ? { ...m, status } : m
-            ),
-          }));
-          break;
-        }
-
-        case 'message_status_batch': {
-          const { conversationId, messageIds, status } = event;
-          const idSet = new Set(messageIds);
-          setMessagesByConv((prev) => ({
-            ...prev,
-            [conversationId]: (prev[conversationId] || []).map((m) =>
-              idSet.has(m.id) ? { ...m, status } : m
-            ),
-          }));
-          break;
-        }
-
-        case 'message_edited': {
-          const { conversationId, messageId, text, editedAt } = event;
-          setMessagesByConv((prev) => ({
-            ...prev,
-            [conversationId]: (prev[conversationId] || []).map((m) =>
-              m.id === messageId ? { ...m, text, edited: true, editedAt } : m
-            ),
-          }));
-          break;
-        }
-
-        case 'message_deleted': {
-          const { conversationId, messageId } = event;
-          setMessagesByConv((prev) => ({
-            ...prev,
-            [conversationId]: (prev[conversationId] || []).map((m) =>
-              m.id === messageId
-                ? { ...m, deleted: true, text: 'This message was deleted' }
-                : m
-            ),
-          }));
-          break;
-        }
-
-        case 'user_updated': {
-          const updated = event.user;
-          setUsers((prev) => {
-            const exists = prev.some((u) => u.uid === updated.uid);
-            if (!exists) return [...prev, updated];
-            return prev.map((u) => (u.uid === updated.uid ? updated : u));
-          });
-          break;
-        }
-
-        case 'users_changed': {
-          fetchUsers().then(setUsers).catch(console.error);
-          break;
-        }
-
-        default:
-          break;
+          return { ...prev, [convId]: remaining };
+        });
+      },
+      (removedConvId) => {
+        setMessagesByConv((prev) => {
+          if (!(removedConvId in prev)) return prev;
+          const next = { ...prev };
+          delete next[removedConvId];
+          return next;
+        });
       }
-    });
-    return () => unsub();
-  }, [subscribe, user?.uid, selectedUserId, sendReadReceiptWs]);
+    );
 
-  const selectedUser = useMemo(
-    () => users.find((u) => u.uid === selectedUserId) || null,
-    [users, selectedUserId]
-  );
+    return () => unsub();
+  }, [user?.uid]);
+
+  // Automatically promote incoming messages to 'delivered' or 'read'
+  useEffect(() => {
+    if (!user?.uid) return;
+
+    for (const [convId, msgs] of Object.entries(messagesByConv)) {
+      const toRead = [];
+      const toDeliver = [];
+
+      for (const m of msgs) {
+        if (m.receiverId !== user.uid) continue;
+
+        if (m.status === 'read') {
+          pendingReadRef.current.delete(m.id);
+          pendingDeliveredRef.current.delete(m.id);
+          continue;
+        }
+
+        if (m.status === 'delivered') {
+          pendingDeliveredRef.current.delete(m.id);
+        }
+
+        const isActiveChat = selectedUserId === m.senderId;
+        if (isActiveChat) {
+          if (!pendingReadRef.current.has(m.id)) {
+            pendingReadRef.current.add(m.id);
+            toRead.push(m.id);
+          }
+        } else if (m.status === 'sent') {
+          if (!pendingDeliveredRef.current.has(m.id)) {
+            pendingDeliveredRef.current.add(m.id);
+            toDeliver.push(m.id);
+          }
+        }
+      }
+
+      if (toRead.length > 0) {
+        markMessagesRead(convId, toRead).catch((err) => {
+          console.error('Failed to mark messages read:', err);
+          for (const id of toRead) pendingReadRef.current.delete(id);
+        });
+      }
+
+      if (toDeliver.length > 0) {
+        markMessagesDelivered(convId, toDeliver).catch((err) => {
+          console.error('Failed to mark messages delivered:', err);
+          for (const id of toDeliver) pendingDeliveredRef.current.delete(id);
+        });
+      }
+    }
+  }, [messagesByConv, selectedUserId, user?.uid]);
+
+  const selectedUser = useMemo(() => {
+    const found = users.find((u) => u.uid === selectedUserId);
+    if (!found) return null;
+    const liveLastSeen = lastSeenByUser[found.uid];
+    if (typeof liveLastSeen === 'number' && liveLastSeen > (found.lastSeen || 0)) {
+      return { ...found, lastSeen: liveLastSeen };
+    }
+    return found;
+  }, [users, selectedUserId, lastSeenByUser]);
 
   const activeConversationId = useMemo(() => {
     if (!user?.uid || !selectedUser?.uid) return null;
     return getConversationId(user.uid, selectedUser.uid);
   }, [user?.uid, selectedUser?.uid]);
 
-  const activeMessages = useMemo(
-    () => (activeConversationId ? messagesByConv[activeConversationId] || [] : []),
-    [messagesByConv, activeConversationId]
-  );
-
-  // Mark unread messages as read when opening a conversation
-  useEffect(() => {
-    if (!user?.uid || !selectedUser?.uid || !activeConversationId) return;
-    const unreadIds = activeMessages
-      .filter((m) => m.receiverId === user.uid && m.status !== 'read')
-      .map((m) => m.id);
-
-    if (unreadIds.length > 0) {
-      markMessagesRead(activeConversationId, unreadIds).catch(console.error);
-      sendReadReceiptWs(activeConversationId, selectedUser.uid, unreadIds);
-      const idSet = new Set(unreadIds);
-      setMessagesByConv((prev) => ({
-        ...prev,
-        [activeConversationId]: (prev[activeConversationId] || []).map((m) =>
-          idSet.has(m.id) ? { ...m, status: 'read' } : m
-        ),
-      }));
+  const mergedMessagesByConv = useMemo(() => {
+    const pendingKeys = Object.keys(pendingMsgsByConv);
+    if (pendingKeys.length === 0) return messagesByConv;
+    const merged = { ...messagesByConv };
+    for (const convId of pendingKeys) {
+      const base = merged[convId] || [];
+      const baseIds = new Set(base.map((m) => m.id));
+      const extras = (pendingMsgsByConv[convId] || []).filter((m) => !baseIds.has(m.id));
+      if (extras.length > 0) {
+        merged[convId] = [...base, ...extras].sort((a, b) => a.timestamp - b.timestamp);
+      }
     }
-  }, [activeConversationId, selectedUser?.uid, user?.uid, activeMessages, sendReadReceiptWs]);
+    return merged;
+  }, [messagesByConv, pendingMsgsByConv]);
+
+  const activeMessages = useMemo(
+    () => (activeConversationId ? mergedMessagesByConv[activeConversationId] || [] : []),
+    [mergedMessagesByConv, activeConversationId]
+  );
 
   const lastMessagesByUser = useMemo(() => {
     const map = {};
@@ -206,13 +181,13 @@ export default function ChatLayout() {
     for (const u of users) {
       if (u.uid === user.uid) continue;
       const convId = getConversationId(user.uid, u.uid);
-      const list = messagesByConv[convId];
+      const list = mergedMessagesByConv[convId];
       if (list && list.length > 0) {
         map[u.uid] = list[list.length - 1];
       }
     }
     return map;
-  }, [users, user?.uid, messagesByConv]);
+  }, [users, user?.uid, mergedMessagesByConv]);
 
   const unreadCountsByUser = useMemo(() => {
     const map = {};
@@ -220,13 +195,13 @@ export default function ChatLayout() {
     for (const u of users) {
       if (u.uid === user.uid) continue;
       const convId = getConversationId(user.uid, u.uid);
-      const list = messagesByConv[convId] || [];
+      const list = mergedMessagesByConv[convId] || [];
       map[u.uid] = list.filter(
         (m) => m.receiverId === user.uid && m.status !== 'read'
       ).length;
     }
     return map;
-  }, [users, user?.uid, messagesByConv]);
+  }, [users, user?.uid, mergedMessagesByConv]);
 
   const handleSendMessage = useCallback(
     async (text) => {
@@ -242,68 +217,51 @@ export default function ChatLayout() {
         edited: false,
         deleted: false,
       };
-
-      setMessagesByConv((prev) => ({
+      setPendingMsgsByConv((prev) => ({
         ...prev,
         [activeConversationId]: [...(prev[activeConversationId] || []), msg],
       }));
-
-      sendMessageWs(msg);
-      await saveMessage(msg);
-    },
-    [user?.uid, selectedUser?.uid, activeConversationId, onlineUserIds, sendMessageWs]
-  );
-
-  const handleEditMessage = useCallback(
-    async (msg, newText) => {
-      if (!selectedUser?.uid) return;
-      const { editedAt } = await editMessage(msg.conversationId, msg.id, newText);
-      setMessagesByConv((prev) => ({
-        ...prev,
-        [msg.conversationId]: (prev[msg.conversationId] || []).map((m) =>
-          m.id === msg.id ? { ...m, text: newText, edited: true, editedAt } : m
-        ),
-      }));
-      sendEditWs({
-        conversationId: msg.conversationId,
-        messageId: msg.id,
-        senderId: msg.senderId,
-        receiverId: msg.receiverId,
-        text: newText,
-        editedAt,
-      });
-    },
-    [selectedUser?.uid, sendEditWs]
-  );
-
-  const handleDeleteMessage = useCallback(
-    async (msg) => {
-      await deleteMessage(msg.conversationId, msg.id);
-      setMessagesByConv((prev) => ({
-        ...prev,
-        [msg.conversationId]: (prev[msg.conversationId] || []).map((m) =>
-          m.id === msg.id
-            ? { ...m, deleted: true, text: 'This message was deleted' }
-            : m
-        ),
-      }));
-      sendDeleteWs({
-        conversationId: msg.conversationId,
-        messageId: msg.id,
-        senderId: msg.senderId,
-        receiverId: msg.receiverId,
-      });
-    },
-    [sendDeleteWs]
-  );
-
-  const handleTyping = useCallback(
-    (isTyping) => {
-      if (selectedUser?.uid) {
-        sendTypingWs(selectedUser.uid, isTyping);
+      try {
+        await saveMessage(msg);
+      } catch (err) {
+        console.error('Failed to send message:', err);
+        setPendingMsgsByConv((prev) => {
+          const remaining = (prev[activeConversationId] || []).filter((m) => m.id !== msg.id);
+          if (remaining.length === 0) {
+            const next = { ...prev };
+            delete next[activeConversationId];
+            return next;
+          }
+          return { ...prev, [activeConversationId]: remaining };
+        });
       }
     },
-    [selectedUser?.uid, sendTypingWs]
+    [user?.uid, selectedUser?.uid, activeConversationId, onlineUserIds]
+  );
+
+  const handleEditMessage = useCallback(async (msg, newText) => {
+    try {
+      await editMessage(msg.conversationId, msg.id, newText);
+    } catch (err) {
+      console.error('Failed to edit message:', err);
+    }
+  }, []);
+
+  const handleDeleteMessage = useCallback(async (msg) => {
+    try {
+      await deleteMessage(msg.conversationId, msg.id);
+    } catch (err) {
+      console.error('Failed to delete message:', err);
+    }
+  }, []);
+
+  const handleTyping = useCallback(
+    (receiverId, isTyping) => {
+      if (receiverId) {
+        sendTypingWs(receiverId, isTyping);
+      }
+    },
+    [sendTypingWs]
   );
 
   return (
@@ -334,7 +292,7 @@ export default function ChatLayout() {
                 )}
                 <span className="text-[#94A3B8]">•</span>
                 <span className="px-1.5 py-0.5 rounded-md bg-[#E0F2FE] text-[#0369A1] font-medium">
-                  {isFirebaseConfigured ? 'Firebase' : 'Local Mode'}
+                  {isFirebaseConfigured ? 'Firebase' : 'Not Configured'}
                 </span>
               </div>
             </div>

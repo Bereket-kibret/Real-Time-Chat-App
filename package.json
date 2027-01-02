@@ -4,9 +4,9 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n \"WS,APP\" -c \"cyan,green\" \"npm run dev:server\" \"npm run dev:client\"",
+    "dev": "concurrently -n \"FIREBASE,APP\" -c \"yellow,green\" \"npm run emulators\" \"npm run dev:client\"",
     "dev:client": "vite",
-    "dev:server": "node server/index.js",
+    "emulators": "firebase emulators:start --only auth,firestore,database",
     "build": "vite build",
     "preview": "vite preview"
   },
@@ -15,8 +15,7 @@
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "react-router-dom": "^7.2.0",
-    "ws": "^8.18.1"
+    "react-router-dom": "^7.2.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",

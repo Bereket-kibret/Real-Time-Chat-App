@@ -24,6 +24,20 @@ dist/
 build/
 coverage/
 
+# Firebase local cache, logs, and emulator exports
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+database-debug.log*
+ui-debug.log*
+pubsub-debug.log*
+firebase-export-*/
+emulator-data/
+
+# Local AI agent skills and tooling
+.agents/
+skills-lock.json
+
 # Temporary and cache files
 *.tmp
 *.temp

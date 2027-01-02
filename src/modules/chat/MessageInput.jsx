@@ -12,7 +12,12 @@ export default function MessageInput({
   const [text, setText] = useState('');
   const typingTimeoutRef = useRef(null);
   const isTypingRef = useRef(false);
+  const onTypingRef = useRef(onTyping);
   const inputRef = useRef(null);
+
+  useEffect(() => {
+    onTypingRef.current = onTyping;
+  }, [onTyping]);
 
   useEffect(() => {
     if (editingMessage) {
@@ -23,10 +28,24 @@ export default function MessageInput({
     }
   }, [editingMessage]);
 
+  // Clear typing timer and remote typing flag on unmount or chat switch
+  useEffect(() => {
+    return () => {
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      if (isTypingRef.current) {
+        isTypingRef.current = false;
+        onTypingRef.current(false);
+      }
+    };
+  }, []);
+
   const stopTyping = () => {
     if (isTypingRef.current) {
       isTypingRef.current = false;
-      onTyping(false);
+      onTypingRef.current(false);
     }
     if (typingTimeoutRef.current) {
       clearTimeout(typingTimeoutRef.current);
@@ -39,14 +58,18 @@ export default function MessageInput({
     setText(val);
 
     if (!editingMessage) {
-      if (val.trim() && !isTypingRef.current) {
-        isTypingRef.current = true;
-        onTyping(true);
-      }
-      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-      typingTimeoutRef.current = setTimeout(() => {
+      if (val.trim()) {
+        if (!isTypingRef.current) {
+          isTypingRef.current = true;
+          onTypingRef.current(true);
+        }
+        if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = setTimeout(() => {
+          stopTyping();
+        }, 1500);
+      } else {
         stopTyping();
-      }, 1500);
+      }
     }
   };
 

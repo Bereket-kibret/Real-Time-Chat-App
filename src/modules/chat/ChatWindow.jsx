@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Search, MessageSquareDashed } from 'lucide-react';
 import Avatar from '../../components/Avatar';
 import { OnlineBadge, TypingIndicator } from '../status/StatusIndicator';
@@ -34,18 +34,27 @@ export default function ChatWindow({
   const [editingMessage, setEditingMessage] = useState(null);
   const bottomRef = useRef(null);
 
+  const selectedUid = selectedUser?.uid || null;
+
   // Reset search & editing state when switching conversations
   useEffect(() => {
     setSearchOpen(false);
     setSearchQuery('');
     setEditingMessage(null);
-  }, [selectedUser?.uid]);
+  }, [selectedUid]);
 
   useEffect(() => {
     if (!searchQuery) {
       bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [messages.length, isTyping, selectedUser?.uid, searchQuery]);
+  }, [messages.length, isTyping, selectedUid, searchQuery]);
+
+  const handleTypingForActiveUser = useCallback(
+    (typing) => {
+      if (selectedUid) onTyping(selectedUid, typing);
+    },
+    [selectedUid, onTyping]
+  );
 
   const filteredMessages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -166,8 +175,9 @@ export default function ChatWindow({
 
       {/* Message Composer */}
       <MessageInput
+        key={selectedUid}
         onSend={onSendMessage}
-        onTyping={onTyping}
+        onTyping={handleTypingForActiveUser}
         editingMessage={editingMessage}
         onCancelEdit={() => setEditingMessage(null)}
         onSaveEdit={(msg, newText) => {
